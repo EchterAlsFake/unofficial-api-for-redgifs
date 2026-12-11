@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "unofficial-api-for-redgifs"
-version = "1.1.0"
+version = "1.2.0"
 description = "An asynchronous Python API wrapper for RedGIFs"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -28,7 +28,7 @@ module-root = ""
 source-include = ["README.md", "LICENSE", "MANIFEST.in"]
 
 [dependency-groups]
-dev = ["pytest", "pytest-asyncio", "build"]
+dev = ["pytest", "pytest-asyncio", "build", "browser-cookie3"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -13,11 +13,12 @@ from typing import ClassVar, Literal
 from urllib.parse import urlencode
 
 from base_api import (BaseCore, BaseMedia, CachePolicy, DownloadConfigRAW, ErrorMode,
-                      Helper, IteratorConfig, NotFound, ScrapeStream, media_field,
+                      Helper, IteratorConfig, LoginFailed, NotFound, ScrapeStream, media_field,
                       make_iterator_config)
 from base_api.modules.errors import HTTPStatusError
 from base_api.modules.provider import download_errors, prepare_download_config
 
+from .modules.account import AccountReader, SessionCookies
 from .modules.consts import API_URL, BASE_URL, identifier, iso_date, video_api, video_html
 from .modules.sorting import ProfileSort, Sort
 
@@ -79,7 +80,7 @@ class Video(BaseMedia):
     url: str
     core: BaseCore
     video_id: str = field(init=False)
-    _api: _API | None = field(default=None, repr=False)
+    _api: _API | AccountReader | None = field(default=None, repr=False)
     _seed: dict | None = field(default=None, repr=False)
     expected_type: ClassVar[int] = 1
     title: str | None = media_field("html")
@@ -188,7 +189,7 @@ class User(BaseMedia):
     url: str
     core: BaseCore
     username: str = field(init=False)
-    _api: _API | None = field(default=None, repr=False)
+    _api: _API | AccountReader | None = field(default=None, repr=False)
     _seed: dict | None = field(default=None, repr=False)
     name: str | None = media_field("api")
     description: str | None = media_field("api")
@@ -261,6 +262,12 @@ class User(BaseMedia):
             iterator_config,
         )
 
+    def items(self, *, pages=1, start_page=1, count=40, iterator_config=None):
+        """Yield GIFs and images together in profile order."""
+        return _listing(_api_for(self), f"v2/users/{self.username}/search", Video,
+                        {"count": count, "order": "new"}, pages, start_page,
+                        iterator_config, mixed=True)
+
     def collections(
         self, *, pages=1, start_page=1, count=40, iterator_config=None
     ) -> ScrapeStream[Collection]:
@@ -282,7 +289,7 @@ class Niche(BaseMedia):
     url: str
     core: BaseCore
     niche_id: str = field(init=False)
-    _api: _API | None = field(default=None, repr=False)
+    _api: _API | AccountReader | None = field(default=None, repr=False)
     _seed: dict | None = field(default=None, repr=False)
     name: str | None = media_field("api")
     description: str | None = media_field("api")
@@ -331,7 +338,7 @@ class Collection(BaseMedia):
     core: BaseCore
     username: str
     collection_id: str
-    _api: _API | None = field(default=None, repr=False)
+    _api: _API | AccountReader | None = field(default=None, repr=False)
     _seed: dict | None = field(default=None, repr=False)
     name: str | None = media_field("api")
     description: str | None = media_field("api")
@@ -342,9 +349,16 @@ class Collection(BaseMedia):
     raw_metadata: dict | None = media_field("api")
     loader_methods: ClassVar[dict[str, str]] = {"api": "_load_api"}
 
+    @property
+    def _api_path(self):
+        if isinstance(self._api, AccountReader) and self._owned:
+            return f"v2/me/collections/{self.collection_id}"
+        return f"v2/users/{self.username}/collections/{self.collection_id}"
+
+    _owned: bool = field(default=False, repr=False)
+
     async def _load_api(self):
-        data = self._seed if self._seed is not None else await _api_for(self).get(
-            f"v2/users/{self.username}/collections/{self.collection_id}")
+        data = self._seed if self._seed is not None else await _api_for(self).get(self._api_path)
         if data.get("folderId") != self.collection_id or data.get("userId") != self.username:
             raise NotFound("Mismatched collection")
         return {"name": data.get("folderName"), "description": data.get("description"),
@@ -356,7 +370,7 @@ class Collection(BaseMedia):
         validate_pagination(pages, start_page)
         return _listing(
             _api_for(self),
-            f"v2/users/{self.username}/collections/{self.collection_id}/gifs",
+            f"{self._api_path}/gifs",
             Video,
             {"count": count},
             pages,
@@ -378,6 +392,8 @@ def _extract_items(content, *, kind, key, mixed):
         raise ValueError(f"Missing RedGIFs listing array {key!r}")
     for item in data[key]:
         if kind in {Video, Image}:
+            if item.get("type") not in (1, 2):
+                raise ValueError("Unknown RedGIFs media type")
             if not mixed and item.get("type") != kind.expected_type:
                 raise ValueError("Unexpected media type in filtered listing")
             yield {"url": f"{BASE_URL}/watch/{item['id']}", "_seed": item}
@@ -412,6 +428,8 @@ def _listing(
         raise ValueError("count must be between 1 and 100")
 
     def construct(*, core, **data):
+        if kind is Collection and path == "v2/me/collections":
+            data["_owned"] = True
         actual = Image if mixed and data["_seed"]["type"] == 2 else kind
         return actual(core=api.core, _api=api, **data)
 
@@ -460,9 +478,48 @@ def _listing(
     return ScrapeStream(generate())
 
 
+class Account:
+    """Read liked media, saved collections and followed creators."""
+
+    def __init__(self, core: BaseCore, cookies: SessionCookies):
+        self._reader = AccountReader(core, cookies)
+
+    async def verify_session(self) -> None:
+        profile = await self._reader.get("v1/me")
+        if not profile.get("username"):
+            raise LoginFailed("RedGIFs did not identify a signed-in user.")
+
+    def copy_session_cookies(self):
+        return self._reader.copy_cookies()
+
+    def clear_session(self) -> None:
+        self._reader.clear()
+
+    def get_favorites(self, *, media_type: Literal["all", "gif", "image"] = "all",
+                      pages=1, start_page=1, count=40, iterator_config=None):
+        """Return liked media in feed order, optionally filtered by format."""
+        types = {"all": None, "gif": "g", "image": "i"}
+        if media_type not in types:
+            raise ValueError("media_type must be all, gif or image")
+        if type(count) is not int or not 10 <= count <= 100:
+            raise ValueError("Liked media requires a count between 10 and 100")
+        return _listing(self._reader, "v2/feeds/liked", Image if media_type == "image" else Video,
+                        {"count": count, "type": types[media_type]}, pages, start_page,
+                        iterator_config, mixed=media_type == "all")
+
+    def get_collections(self, *, pages=1, start_page=1, count=40, iterator_config=None):
+        return _listing(self._reader, "v2/me/collections", Collection, {"count": count},
+                        pages, start_page, iterator_config, key="collections")
+
+    def get_subscriptions(self, *, pages=1, start_page=1, count=40, iterator_config=None):
+        return _listing(self._reader, "v2/me/following", User, {"count": count},
+                        pages, start_page, iterator_config, key="items")
+
+
 class Client:
     def __init__(self, core: BaseCore | None = None, *, _api: _API | None = None):
         self.core = core if core is not None else BaseCore()
+        self.account: Account | None = None
         self._owns_core = core is None
         self._api = _api or _API(self.core)
 
@@ -475,6 +532,23 @@ class Client:
     async def close(self):
         if self._owns_core:
             await self.core.close()
+
+    def get_account(self, cookies: SessionCookies) -> Account:
+        self.account = Account(self.core, cookies)
+        return self.account
+
+    async def get_media(self, url: str, *, load_html: bool = False) -> Video | Image:
+        """Resolve a watch URL or ID to the media type reported by RedGIFs."""
+        media_id = identifier(url)
+        seed = (await self._api.get(f"v2/gifs/{media_id}"))["gif"]
+        model = {1: Video, 2: Image}.get(seed.get("type"))
+        if model is None:
+            raise NotFound("Unknown RedGIFs media type")
+        media = model(url=url, core=self.core, _api=self._api, _seed=seed)
+        await media.load_sources("api")
+        if load_html:
+            await media.load_sources("html")
+        return media
 
     async def get_video(self, url: str, load_html: bool = False, load_api: bool = True) -> Video:
         video = Video(url=url, core=self.core, _api=self._api)
