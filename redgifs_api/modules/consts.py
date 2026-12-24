@@ -41,11 +41,9 @@ def iso_date(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if isinstance(value, (int, float)) else None
 
 
-def video_api(data: dict, expected_id: str, expected_type: int) -> dict:
-    if not isinstance(data, dict) or str(data.get("id", "")).lower() != expected_id or data.get("type") != expected_type:
-        raise NotFound(f"Response does not identify the requested media: {expected_id}")
+def listing_metadata(data: dict) -> dict:
+    """Use public index metadata without constructing playback sources."""
     urls = data.get("urls") or {}
-    sources = {key: urls[key] for key in ("hd", "sd", "silent") if urls.get(key)}
     user = data.get("userName")
     duration = data.get("duration")
     return {
@@ -58,6 +56,16 @@ def video_api(data: dict, expected_id: str, expected_type: int) -> dict:
         "published": data.get("published"), "author": user,
         "author_link": f"{BASE_URL}/users/{user}" if user else None,
         "thumbnail_url": urls.get("thumbnail"), "poster_url": urls.get("poster"),
+    }
+
+
+def video_api(data: dict, expected_id: str, expected_type: int) -> dict:
+    if not isinstance(data, dict) or str(data.get("id", "")).lower() != expected_id or data.get("type") != expected_type:
+        raise NotFound(f"Response does not identify the requested media: {expected_id}")
+    urls = data.get("urls") or {}
+    sources = {key: urls[key] for key in ("hd", "sd", "silent") if urls.get(key)}
+    return {
+        **listing_metadata(data),
         "preview_video_url": urls.get("vthumbnail"), "timeline_url": urls.get("timeline"),
         "content_url": urls.get("hd") or urls.get("sd"), "sources": sources,
         "available_qualities": list(sources), "embed_url": urls.get("html"),

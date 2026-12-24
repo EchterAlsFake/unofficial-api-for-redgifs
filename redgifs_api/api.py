@@ -19,7 +19,7 @@ from base_api.modules.errors import HTTPStatusError
 from base_api.modules.provider import download_errors, prepare_download_config
 
 from .modules.account import AccountReader, SessionCookies
-from .modules.consts import API_URL, BASE_URL, identifier, iso_date, video_api, video_html
+from .modules.consts import API_URL, BASE_URL, identifier, iso_date, listing_metadata, video_api, video_html
 from .modules.sorting import ProfileSort, Sort
 
 
@@ -396,7 +396,12 @@ def _extract_items(content, *, kind, key, mixed):
                 raise ValueError("Unknown RedGIFs media type")
             if not mixed and item.get("type") != kind.expected_type:
                 raise ValueError("Unexpected media type in filtered listing")
-            yield {"url": f"{BASE_URL}/watch/{item['id']}", "_seed": item}
+            fields = listing_metadata(item)
+            yield {
+                "url": f"{BASE_URL}/watch/{item['id']}",
+                "_seed": item,
+                **{key: value for key, value in fields.items() if value is not None},
+            }
         elif kind is User:
             yield {"url": f"{BASE_URL}/users/{item['username']}", "_seed": item}
         elif kind is Niche:
